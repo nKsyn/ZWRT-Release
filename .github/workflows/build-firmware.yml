@@ -1,16 +1,21 @@
 name: Build Firmware
 
-# ZWRT 固件编译入口。本仓库只放 workflow，源码始终从 nKsyn/ZWRT 检出，
-# 因此换分支编译不需要改这里的任何代码，运行时选分支即可。
+# ZWRT 固件编译入口。本仓库只放 workflow，源码从运行时可填的仓库检出，
+# 因此换仓库、换分支编译都不需要改这里的任何代码。
 # 仅支持手动触发：本仓库任何 push 都不会自动编译。
 # Actions 页面 -> 左侧 "Build Firmware" -> "Run workflow"。
-run-name: Build ${{ inputs.branch }} / ${{ inputs.device }} by @${{ github.actor }}
+run-name: Build ${{ inputs.repo }}@${{ inputs.branch }} / ${{ inputs.device }} by @${{ github.actor }}
 
 on:
   workflow_dispatch:
     inputs:
+      repo:
+        description: '源码仓库（owner/name 或 GitHub 链接，如 nKsyn/ZWRT、https://github.com/fxfall/ZWRT.git）'
+        required: false
+        type: string
+        default: nKsyn/ZWRT
       branch:
-        description: '要编译的分支/标签（ZWRT 仓库，如 master、hx5-9salite、v1.4.0）'
+        description: '要编译的分支/标签/commit（如 master、hx5-9salite、v1.4.0）'
         required: true
         type: string
         default: master
@@ -46,19 +51,25 @@ on:
         required: false
         type: string
         default: ''
+      publish_release:
+        description: '把产物作为原始文件发布到 Release（勾掉则改为上传 Artifact 压缩包）'
+        required: false
+        type: boolean
+        default: true
 
-# 同一分支同一机型不并发编译，避免抢占 runner 与缓存
+# 同一仓库同一分支同一机型不并发编译，避免抢占 runner 与缓存
 concurrency:
-  group: build-${{ inputs.branch }}-${{ inputs.device }}
+  group: build-${{ inputs.repo }}-${{ inputs.branch }}-${{ inputs.device }}
   cancel-in-progress: false
 
+# 写权限只用于创建 Release；检出源码用不到（跨仓库读公开仓库即可）
 permissions:
-  contents: read
+  contents: write
 
 env:
   TZ: Asia/Shanghai
   GIT_TERMINAL_PROMPT: '0'
-  SRC_REPO: nKsyn/ZWRT
+  DEFAULT_REPO: nKsyn/ZWRT
 
 jobs:
   build:
@@ -67,14 +78,47 @@ jobs:
     timeout-minutes: 350
 
     steps:
-      - name: 解析分支
+      - name: 解析仓库与分支
         id: ref
         env:
+          RAW_REPO: ${{ inputs.repo }}
           BRANCH: ${{ inputs.branch }}
-          GH_TOKEN: ${{ github.token }}
+          # 有 SRC_TOKEN 就用它，这样才能访问私有源码仓库；没有则退回默认 token
+          GH_TOKEN: ${{ secrets.SRC_TOKEN || github.token }}
         run: |
           set -euo pipefail
-          # 产物名里不能带 / 等字符，先做一层归一化
+
+          # 仓库地址归一化，允许以下几种写法：
+          #   owner/name
+          #   https://github.com/owner/name
+          #   https://github.com/owner/name.git
+          #   git@github.com:owner/name.git
+          repo=$(printf '%s' "${RAW_REPO:-$DEFAULT_REPO}" \
+                 | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+                       -e 's#^[A-Za-z][A-Za-z0-9+.-]*://[^/]*/##' \
+                       -e 's#^git@[^:]*:##' \
+                       -e 's#\.git$##' -e 's#/*$##')
+          if ! printf '%s' "$repo" | grep -qE '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'; then
+            echo "::error::仓库地址 \"${RAW_REPO}\" 无法识别，请填 owner/name 或 GitHub 链接，如 nKsyn/ZWRT"
+            exit 1
+          fi
+
+          # 先确认仓库可见：私有仓库拿默认 token 会返回 404，早报错比后面
+          # 在 ls-remote 里看到「找不到分支」好排查
+          code=$(curl -s -o /dev/null -w '%{http_code}' \
+                   -H "Authorization: Bearer ${GH_TOKEN}" \
+                   -H "Accept: application/vnd.github+json" \
+                   "https://api.github.com/repos/${repo}" || echo 000)
+          case "$code" in
+            200) ;;
+            404) echo "::error::${repo} 不存在，或是私有仓库但 token 无权访问（私有仓库请在本仓库 Secrets 配置 SRC_TOKEN）"
+                 exit 1 ;;
+            000|401|403) echo "::warning::GitHub API 返回 ${code}，跳过可见性检查，直接尝试检出" ;;
+            *)   echo "::warning::GitHub API 返回 ${code}，继续尝试检出" ;;
+          esac
+
+          repo_slug=$(printf '%s' "$repo" | tr '/' '-')
+          # 产物名/Release tag 里不能带 / 等字符，先做一层归一化
           slug=$(printf '%s' "$BRANCH" | sed 's#[^A-Za-z0-9._-]#-#g')
 
           if printf '%s' "$BRANCH" | grep -qE '^[0-9a-f]{7,40}$'; then
@@ -82,37 +126,42 @@ jobs:
             # 是为了避开匿名 60 次/小时的限额（runner 出口 IP 是共享的）
             sha=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
                     -H "Accept: application/vnd.github+json" \
-                    "https://api.github.com/repos/${SRC_REPO}/commits/${BRANCH}" 2>/dev/null \
+                    "https://api.github.com/repos/${repo}/commits/${BRANCH}" 2>/dev/null \
                   | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha"])' 2>/dev/null || true)
             if [ -z "${sha:-}" ]; then
-              echo "::error::${SRC_REPO} 中找不到 commit ${BRANCH}（换成分支名，或填完整 40 位 SHA）"
+              echo "::error::${repo} 中找不到 commit ${BRANCH}（换成分支名，或填完整 40 位 SHA）"
               exit 1
             fi
           else
-            lines=$(git ls-remote "https://github.com/${SRC_REPO}.git" \
+            lines=$(git ls-remote "https://github.com/${repo}.git" \
                       "refs/heads/${BRANCH}" "refs/tags/${BRANCH}" 2>/dev/null || true)
             if [ -z "$lines" ]; then
-              echo "::error::${SRC_REPO} 中找不到分支或标签 ${BRANCH}"
+              echo "::error::${repo} 中找不到分支或标签 ${BRANCH}"
               echo "当前可用分支："
-              git ls-remote --heads "https://github.com/${SRC_REPO}.git" | sed 's#.*refs/heads/#  - #'
+              git ls-remote --heads "https://github.com/${repo}.git" | sed 's#.*refs/heads/#  - #'
               exit 1
             fi
             sha=$(printf '%s\n' "$lines" | head -1 | cut -f1)
           fi
 
-          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
-          echo "slug=${slug}" >> "$GITHUB_OUTPUT"
-          echo "将编译 ${SRC_REPO}@${BRANCH} -> ${sha}"
+          {
+            echo "repo=${repo}"
+            echo "repo_slug=${repo_slug}"
+            echo "sha=${sha}"
+            echo "slug=${slug}"
+          } >> "$GITHUB_OUTPUT"
+          echo "将编译 ${repo}@${BRANCH} -> ${sha}"
 
-      - name: 检出 ZWRT 源码
+      - name: 检出源码
         uses: actions/checkout@v4
         with:
-          # 源码仓库固定，编译哪条分支由上面的 branch 输入决定。
-          # 若源码仓库改为私有，这里要换成 PAT：token: ${{ secrets.SRC_TOKEN }}
-          repository: nKsyn/ZWRT
+          # 仓库来自上面的 repo 输入（已归一化成 owner/name）
+          repository: ${{ steps.ref.outputs.repo }}
           # 按解析出的完整 commit 检出：即使编译期间分支又有了新提交，产物也和
           # run 摘要里记录的 commit 严格对应
           ref: ${{ steps.ref.outputs.sha }}
+          # 私有源码仓库需要 SRC_TOKEN；公开仓库用默认 token 即可
+          token: ${{ secrets.SRC_TOKEN || github.token }}
           # 取完整历史，版本号 / git describe 才能正确生成（仓库本身只有 20 MB）
           fetch-depth: 0
 
@@ -304,6 +353,8 @@ jobs:
         env:
           PACKAGES: ${{ inputs.packages }}
           REF_SHA: ${{ steps.ref.outputs.sha }}
+          SRC: ${{ steps.ref.outputs.repo }}
+          SRC_BRANCH: ${{ inputs.branch }}
         run: |
           set -euo pipefail
           OUT=bin/targets/zte/zx279133
@@ -327,7 +378,7 @@ jobs:
             echo
             echo "| 项目 | 值 |"
             echo "| :--- | :--- |"
-            echo "| 源码 | \`nKsyn/ZWRT\` @ \`${{ inputs.branch }}\` |"
+            echo "| 源码 | \`${SRC}\` @ \`${SRC_BRANCH}\` |"
             echo "| commit | \`${REF_SHA:0:10}\` |"
             echo "| 机型 | \`${{ inputs.device }}\` |"
             echo "| 附加软件包 | \`${PACKAGES:-（无）}\` |"
@@ -343,10 +394,71 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: 上传固件
+      # 默认把镜像作为「原始文件」逐個发布到 Release。Release 的 assets 不做任何
+      # 打包/压缩，下载下来就是 .bin 本身，可以直接刷机。
+      - name: 发布到 Release（原始文件，不打包）
+        # UI 里 boolean 输入是字符串 'true'/'false'，API 派发时可能是真布尔，
+        # 所以判「不是 false」而不是「等于 true」，默认行为才是发布
+        if: github.event.inputs.publish_release != 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SRC: ${{ steps.ref.outputs.repo }}
+          SRC_BRANCH: ${{ inputs.branch }}
+          REPO_SLUG: ${{ steps.ref.outputs.repo_slug }}
+          SLUG: ${{ steps.ref.outputs.slug }}
+          REF_SHA: ${{ steps.ref.outputs.sha }}
+          DEVICE: ${{ inputs.device }}
+          PACKAGES: ${{ inputs.packages }}
+        run: |
+          set -euo pipefail
+          OUT=bin/targets/zte/zx279133
+
+          tag="build-${REPO_SLUG}-${DEVICE}-${SLUG}-${REF_SHA:0:8}"
+          tag=$(printf '%s' "$tag" | sed 's#[^A-Za-z0-9._-]#-#g' | cut -c1-120)
+
+          mapfile -t files < <(find "$OUT" -type f \
+            \( -name '*sysupgrade.bin' -o -name '*factory.bin' -o -name '*.itb' \
+               -o -name 'sha256sums' -o -name 'SHA256SUMS.ci' \) | sort)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::没有可发布的镜像文件"
+            exit 1
+          fi
+          echo "发布 ${#files[@]} 个原始文件到 tag ${tag}："
+          printf '  %s\n' "${files[@]}"
+
+          notes=$(mktemp)
+          {
+            echo "| 项目 | 值 |"
+            echo "| :--- | :--- |"
+            echo "| 源码 | \`${SRC}\` @ \`${SRC_BRANCH}\` |"
+            echo "| commit | \`${REF_SHA}\` |"
+            echo "| 机型 | \`${DEVICE}\` |"
+            echo "| 附加软件包 | \`${PACKAGES:-（无）}\` |"
+            echo
+            echo "产物为原始文件（非压缩包），下载后可直接 sysupgrade。"
+            echo
+            echo '```'
+            cat "$OUT/SHA256SUMS.ci" 2>/dev/null || true
+            echo '```'
+          } > "$notes"
+
+          # tag 已存在（例如同一 commit 重跑）时改为追加/覆盖同名资产
+          if ! gh release create "$tag" "${files[@]}" \
+                 --title "${DEVICE} ${SLUG} ${REF_SHA:0:8}" \
+                 --notes-file "$notes"; then
+            echo "tag ${tag} 已存在，改为覆盖上传"
+            gh release upload "$tag" "${files[@]}" --clobber
+          fi
+
+          echo "::notice::产物已发布: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${tag}"
+
+      # 勾掉 publish_release 时的兜底：GitHub 的 Artifact 本质是 zip，这里把
+      # compression-level 设为 0（只存储、不压缩），解压近乎零耗时。
+      - name: 上传固件（Artifact，压缩级别 0）
+        if: github.event.inputs.publish_release == 'false'
         uses: actions/upload-artifact@v4
         with:
-          name: firmware-${{ inputs.device }}-${{ steps.ref.outputs.slug }}-${{ steps.ref.outputs.sha }}
+          name: firmware-${{ steps.ref.outputs.repo_slug }}-${{ inputs.device }}-${{ steps.ref.outputs.slug }}-${{ steps.ref.outputs.sha }}
           path: |
             bin/targets/zte/zx279133/**/*sysupgrade.bin
             bin/targets/zte/zx279133/**/*factory.bin
@@ -355,4 +467,5 @@ jobs:
             bin/targets/zte/zx279133/**/profiles.json
             bin/targets/zte/zx279133/**/SHA256SUMS.ci
           if-no-files-found: error
+          compression-level: 0
           retention-days: 30
