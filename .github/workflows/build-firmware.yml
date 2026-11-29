@@ -123,11 +123,31 @@ jobs:
                       /usr/local/share/boost /opt/hostedtoolcache/CodeQL
           sudo docker image prune -af >/dev/null 2>&1 || true
 
-          # 7 GB 内存跑 -j4 偶发 OOM（尤其 golang/rust 包），加 swap 兜底
-          sudo fallocate -l 4G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=4096
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
+          # 7 GB 内存跑 -j4 偶发 OOM（尤其 golang/rust 包），加 swap 兜底。
+          # 新版 runner 镜像可能已经预置并启用了 /swapfile，此时再 fallocate
+          # 同一个文件会得到 ETXTBSY（Text file busy），dd 也一样，所以先看
+          # 现成的 swap 够不够用，不够才解除占用后重建。
+          swap_mb=$(free -m | awk '/^Swap:/ {print $2}')
+          if [ "${swap_mb:-0}" -ge 3072 ]; then
+            echo "runner 已有 ${swap_mb} MiB swap，跳过创建"
+          else
+            set +e
+            sudo swapoff /swapfile 2>/dev/null
+            sudo rm -f /swapfile
+            sudo fallocate -l 4G /swapfile 2>/dev/null
+            if [ ! -s /swapfile ]; then
+              sudo rm -f /swapfile
+              sudo dd if=/dev/zero of=/swapfile bs=1M count=4096 status=none
+            fi
+            sudo chmod 600 /swapfile && sudo mkswap /swapfile >/dev/null && sudo swapon /swapfile
+            if [ $? -ne 0 ]; then
+              # swap 只是 OOM 兜底，建不出来不应该让整个编译失败；但要在日志里
+              # 明确留下警告，方便判断后面的 OOM 是否与此有关
+              echo "::warning::swap 创建失败，将只用物理内存编译（OOM 风险上升）"
+            fi
+            set -e
+          fi
+
           df -h / && free -h
 
       - name: 安装编译依赖
