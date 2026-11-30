@@ -402,6 +402,11 @@ jobs:
         if: github.event.inputs.publish_release != 'false'
         env:
           GH_TOKEN: ${{ github.token }}
+          # gh 不看 GITHUB_REPOSITORY，而是按当前目录的 git remote 推断仓库；这里
+          # 检出的是源码仓库（如 nKsyn/ZWRT），而 runner 的 GITHUB_TOKEN 只对承载
+          # workflow 的本仓库有写权限，所以不显式指定就会 403
+          # "Resource not accessible by integration"。
+          GH_REPO: ${{ github.repository }}
           SRC: ${{ steps.ref.outputs.repo }}
           SRC_BRANCH: ${{ inputs.branch }}
           REPO_SLUG: ${{ steps.ref.outputs.repo_slug }}
@@ -442,20 +447,27 @@ jobs:
             echo '```'
           } > "$notes"
 
-          # tag 已存在（例如同一 commit 重跑）时改为追加/覆盖同名资产
-          if ! gh release create "$tag" "${files[@]}" \
-                 --title "${DEVICE} ${SLUG} ${REF_SHA:0:8}" \
-                 --notes-file "$notes"; then
-            echo "tag ${tag} 已存在，改为覆盖上传"
+          # 先判断 Release 是否真的存在，再决定 create 还是 upload。不能靠
+          # 「create 失败就当 tag 已存在」——权限错误、网络错误都会被误判成
+          # tag 冲突，接着 upload 一个不存在的 release，报 "release not found"，
+          # 把真正的原因（403）盖掉。
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release ${tag} 已存在，覆盖同名资产"
             gh release upload "$tag" "${files[@]}" --clobber
+          else
+            gh release create "$tag" "${files[@]}" \
+              --title "${DEVICE} ${SLUG} ${REF_SHA:0:8}" \
+              --notes-file "$notes"
           fi
 
           echo "::notice::产物已发布: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${tag}"
 
       # 勾掉 publish_release 时的兜底：GitHub 的 Artifact 本质是 zip，这里把
       # compression-level 设为 0（只存储、不压缩），解压近乎零耗时。
+      # failure() 是第二种触发条件：Release 发布那一步挂了（权限、网络、API
+      # 变更）时，别把已经编好的固件一起丢掉——重新编一次要一小时。
       - name: 上传固件（Artifact，压缩级别 0）
-        if: github.event.inputs.publish_release == 'false'
+        if: github.event.inputs.publish_release == 'false' || failure()
         uses: actions/upload-artifact@v4
         with:
           name: firmware-${{ steps.ref.outputs.repo_slug }}-${{ inputs.device }}-${{ steps.ref.outputs.slug }}-${{ steps.ref.outputs.sha }}
