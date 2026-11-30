@@ -23,6 +23,10 @@ Release。
 不想要 Release、只要 Artifact 压缩包的话，取消勾选 `publish_release`——那时上传的
 Artifact 也会用 `compression-level: 0`（只存储、不压缩），解压几乎零耗时。
 
+Release 建在**本仓库**（不是源码仓库）：runner 的 `GITHUB_TOKEN` 只对承载 workflow 的
+仓库有写权限，往源码仓库发布需要额外的 PAT。同一 commit 重跑会覆盖同名资产；万一发布
+这一步失败，固件仍会以 Artifact 形式保留，不用重新编一小时。
+
 ## 输入参数
 
 | 参数 | 必填 | 说明 |
