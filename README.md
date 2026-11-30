@@ -33,7 +33,7 @@ Release 建在**本仓库**（不是源码仓库）：runner 的 `GITHUB_TOKEN` 
 | :--- | :--- | :--- |
 | `repo` | 否 | 源码仓库，默认 `nKsyn/ZWRT`。支持 `owner/name`、`https://github.com/owner/name`、`https://github.com/owner/name.git`、`git@github.com:owner/name.git` 四种写法，前后空格和结尾 `/` 会自动去掉 |
 | `branch` | 是 | 该仓库的分支 / 标签 / commit，默认 `master`，例如 `hx5-9salite`、`v1.4.0`、`2abd06b`。填错会在第一步直接列出可用分支 |
-| `device` | 是 | 目标机型：`cmdc_hx5_9salite`、`zte_zxslc-sr1010`、`zte_zxslc-sr1010-max`、`star_sg350h`、`zte_f7005mv3`、`zte_g7615` |
+| `device` | 是 | 目标机型：`cmdc_hx5-9salite`、`zte_zxslc-sr1010`、`zte_zxslc-sr1010-max`、`star_sg350h`、`zte_f7005mv3`、`zte_g7615` |
 | `packages` | 否 | 附加软件包，空格或逗号分隔，`-` 前缀表示关闭，如 `luci-app-ttyd htop -luci-app-upnp` |
 | `extra_feeds` | 否 | 追加 feed，每行一条 `src-git`，如 `src-git small https://github.com/kenzok8/small-package` |
 | `with_initramfs` | 否 | 同时产出 ramdisk / `initramfs-factory.bin` |
