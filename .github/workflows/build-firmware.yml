@@ -224,6 +224,7 @@ jobs:
       # 一次全量编译从 ~70 分钟压到 ~45 分钟。A 与 B 叠加时 B 会覆盖同一批目录，
       # 内容一致，没有冲突。
       - name: 恢复源码包缓存
+        id: cache-dl
         uses: actions/cache/restore@v4
         with:
           path: dl
@@ -233,6 +234,7 @@ jobs:
             dl-zte-zx279133-
 
       - name: 恢复 host 工具缓存
+        id: cache-hosttools
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -243,6 +245,7 @@ jobs:
           key: hosttools-zte-zx279133-${{ hashFiles('tools/**', 'rules.mk') }}
 
       - name: 恢复交叉工具链缓存
+        id: cache-toolchain
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -476,11 +479,13 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # A 层缓存的回写：只在编译成功时存，避免把半成品塞进缓存。
-      # key 与上面 restore 完全一致，命中过的不会重复上传（重复保存会打 warning，
-      # 用 continue-on-error 兜住，不影响出固件）。
+      # A 层缓存的回写：只在编译成功、且本次没有精确命中同一个 key 时才存。
+      # cache/save 不像 cache 动作那样会自己判断"已经在缓存里"，key 已存在时它
+      # 仍会打包上传，然后在 reserve 阶段撞 409 并打出一条
+      # "Unable to reserve cache ... another job may be creating this cache"
+      # 的 warning —— 内容已经在了，这次保存纯属白干。用 restore 的输出门控掉。
       - name: 保存编译中间产物缓存
-        if: success()
+        if: success() && steps.cache-hosttools.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
@@ -490,7 +495,7 @@ jobs:
           key: hosttools-zte-zx279133-${{ hashFiles('tools/**', 'rules.mk') }}
 
       - name: 保存交叉工具链缓存
-        if: success()
+        if: success() && steps.cache-toolchain.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
@@ -500,7 +505,7 @@ jobs:
           key: toolchain-zte-zx279133-${{ hashFiles('toolchain/**', 'rules.mk', 'include/version.mk') }}
 
       - name: 保存源码包缓存
-        if: success()
+        if: success() && steps.cache-dl.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
