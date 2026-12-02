@@ -41,9 +41,28 @@ Release 建在**本仓库**（不是源码仓库）：runner 的 `GITHUB_TOKEN` 
 | `publish_release` | 否 | 默认勾选：产物作为原始文件发布到 Release。取消勾选则改为上传 Artifact（压缩级别 0） |
 | `build_cache` | 否 | 整树编译缓存：`off`（默认）不碰；`restore` 先展开上次快照再增量编译；`save` 编完存一份；`restore+save` 两者都做。详见下一节 |
 
-## 整树编译缓存（`build_cache`）
+## 编译缓存
 
-一次完整编译约 70–90 分钟，其中大半花在交叉工具链、host 工具和几百个软件包上。
+一次完整编译约 70–90 分钟，大半花在交叉工具链、host 工具、源码包下载和几百个软件包上。
+这里叠了两层缓存，互相独立：
+
+### A 层：分段缓存（始终生效，不需要任何参数）
+
+三段分开存在 Actions cache 里，跟我们的代码改动无关，命中率很高：
+
+| 缓存 | 路径 | key 依据 | 命中省下 |
+| :--- | :--- | :--- | :--- |
+| 源码包 | `dl` | `feeds.conf*` 内容哈希 | 5–10 分钟下载 |
+| host 工具 | `build_dir/host`、`staging_dir/host` | `tools/**`、`rules.mk` | 8–12 分钟 |
+| 交叉工具链 | `build_dir/toolchain-*`、`staging_dir/toolchain-*` | `toolchain/**`、`rules.mk`、`include/version.mk` | 15–20 分钟 |
+
+- 只在**编译成功**后回写（`actions/cache/save` + `if: success()`），不会把半成品写进缓存；
+- host 工具和工具链**只吃精确 key**、不做前缀回退：它们和 `build_dir` 里的 stamp 是配套的，
+  拿旧缓存兜底会让 `make` 误判"已经编过"。源码包允许前缀回退（缺的由 `make download` 补）；
+- 所以即使 `build_cache=off`，一次全量编译也能从 ~70 分钟压到 ~45 分钟。
+
+### B 层：整树快照（`build_cache`，默认关闭）
+
 `build_cache` 把编完的 `build_dir` + `staging_dir` + `dl` 打成 zstd 快照，存到**本仓库
 Release**（tag 前缀 `buildcache-<机型>-<分支>`，不是固件），下次开编前先展开、再 `make`
 增量编译，只重编有改动的部分。
@@ -57,8 +76,12 @@ Release**（tag 前缀 `buildcache-<机型>-<分支>`，不是固件），下次
   几分钟；如果磁盘吃紧（展开后根分区不足 15 GB 会打 warning），改用 `off` 全量编译。
 - 快照里**不含** `.config`：每次仍按 `device` / `packages` / `extra_config` 重新生成，
   所以换参数不会带上旧配置，只是复用已编好的对象。
-- 它和下面的 ccache 是两套东西：ccache 命中只省「编译单个文件」，整树快照还省掉
-  configure、工具链构建和源码解压。
+- 与 A 层叠加时 B 会覆盖同一批目录，内容一致，没有冲突；B 命中后 A 的展开就纯属多余
+  （一两分钟），换来的是"A 失败时 B 仍能兜底"。
+
+ccache 是第三样东西，只省"编译单个文件"的时间，上限压到 1 GB，避免把仓库的
+10 GB Actions cache 配额挤爆。
+
 
 ## 三个提前拦截
 
@@ -75,5 +98,9 @@ Release**（tag 前缀 `buildcache-<机型>-<分支>`，不是固件），下次
 - 编译私有仓库：在本仓库 `Settings → Secrets → Actions` 加 `SRC_TOKEN`（对该源码仓库有读
   权限的 PAT），workflow 会自动用它做 API 检查和检出；
 - 本仓库是 public，Actions 不计入私有仓库的免费额度；
-- ccache 缓存在 Actions cache，key 按「机型 + 分支」区分，同一分支二次编译会快很多；
+- Actions cache 的 10 GB 配额由 ccache（≤1 GB）+ A 层的 `dl` / host 工具 / 工具链
+  （合计约 5–6 GB）共用，key 都是内容哈希：上游升 gcc 或改 `tools/` 会自然产生新条目，
+  旧条目过期后由 GitHub 按 LRU 淘汰，吃紧时也可以手动删；
+- B 层的整树快照存在 Release 里，不占这份配额；但它和固件一样会长期保留，换机型/换分支
+  各一份，不需要了直接删对应 `buildcache-*` 的 Release 即可；
 - Release 里的固件长期保留（不像 Artifact 30 天过期）；Artifact 兜底保留 30 天。

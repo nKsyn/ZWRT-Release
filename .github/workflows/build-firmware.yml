@@ -219,6 +219,37 @@ jobs:
             bzip2 xz-utils patch time autoconf automake libtool-bin pkg-config ccache zstd
           ccache --version | head -1
 
+      # A 层缓存（分段，始终生效）：源码包 / host 工具 / 交叉工具链三段分开存。
+      # 这三样跟我们的代码改动无关，命中率高、体积可控，即使不用 B 层也能把
+      # 一次全量编译从 ~70 分钟压到 ~45 分钟。A 与 B 叠加时 B 会覆盖同一批目录，
+      # 内容一致，没有冲突。
+      - name: 恢复源码包缓存
+        uses: actions/cache/restore@v4
+        with:
+          path: dl
+          # dl 只跟 feeds 有关；允许前缀回退，缺的包由后面的 make download 补齐
+          key: dl-zte-zx279133-${{ hashFiles('feeds.conf*') }}
+          restore-keys: |
+            dl-zte-zx279133-
+
+      - name: 恢复 host 工具缓存
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            build_dir/host
+            staging_dir/host
+          # 只吃精确 key：host 工具和 build_dir 里的 stamp 是配套的，拿旧缓存兜底
+          # 会让 make 误判"已经编过"，所以宁可重编
+          key: hosttools-zte-zx279133-${{ hashFiles('tools/**', 'rules.mk') }}
+
+      - name: 恢复交叉工具链缓存
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            build_dir/toolchain-*
+            staging_dir/toolchain-*
+          key: toolchain-zte-zx279133-${{ hashFiles('toolchain/**', 'rules.mk', 'include/version.mk') }}
+
       # 整树编译缓存（方案 B）：把上次编完的 build_dir/staging_dir/dl 展开回源码树，
       # 后面的 make 只重编有改动的部分。快照按「机型 + 分支」各存一份，放在本仓库
       # Release（tag 前缀 buildcache-），不占 Actions cache 的 10 GB 配额。
@@ -380,7 +411,9 @@ jobs:
       - name: 预下载源码包
         run: |
           set -o pipefail
-          ccache -M 3G || true
+          # 配额留给 A 层的工具链/dl 缓存：ccache 实测只长到 ~730 MB，
+          # 3G 上限没必要，压到 1G 避免把整个仓库的 10 GB 配额挤爆
+          ccache -M 1G || true
           # 并发下载偶发失败，串行再补一次
           make download -j8 || make download -j1 V=s || true
           # 下载中断会留下 0 字节文件，等到编译才报错很难排查，这里提前提示
@@ -442,6 +475,37 @@ jobs:
             cat SHA256SUMS.ci
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # A 层缓存的回写：只在编译成功时存，避免把半成品塞进缓存。
+      # key 与上面 restore 完全一致，命中过的不会重复上传（重复保存会打 warning，
+      # 用 continue-on-error 兜住，不影响出固件）。
+      - name: 保存编译中间产物缓存
+        if: success()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            build_dir/host
+            staging_dir/host
+          key: hosttools-zte-zx279133-${{ hashFiles('tools/**', 'rules.mk') }}
+
+      - name: 保存交叉工具链缓存
+        if: success()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            build_dir/toolchain-*
+            staging_dir/toolchain-*
+          key: toolchain-zte-zx279133-${{ hashFiles('toolchain/**', 'rules.mk', 'include/version.mk') }}
+
+      - name: 保存源码包缓存
+        if: success()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: dl
+          key: dl-zte-zx279133-${{ hashFiles('feeds.conf*') }}
 
       # 编完把整棵树打成快照存回 Release，供下次 build_cache=restore 展开。
       # Release 单文件上限 2 GB，所以用 split 切成 1.9 GB 分卷；解压时按文件名顺序
