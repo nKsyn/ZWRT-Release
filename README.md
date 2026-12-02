@@ -39,6 +39,26 @@ Release 建在**本仓库**（不是源码仓库）：runner 的 `GITHUB_TOKEN` 
 | `with_initramfs` | 否 | 同时产出 ramdisk / `initramfs-factory.bin` |
 | `extra_config` | 否 | 追加任意 `.config` 行，高级用法 |
 | `publish_release` | 否 | 默认勾选：产物作为原始文件发布到 Release。取消勾选则改为上传 Artifact（压缩级别 0） |
+| `build_cache` | 否 | 整树编译缓存：`off`（默认）不碰；`restore` 先展开上次快照再增量编译；`save` 编完存一份；`restore+save` 两者都做。详见下一节 |
+
+## 整树编译缓存（`build_cache`）
+
+一次完整编译约 70–90 分钟，其中大半花在交叉工具链、host 工具和几百个软件包上。
+`build_cache` 把编完的 `build_dir` + `staging_dir` + `dl` 打成 zstd 快照，存到**本仓库
+Release**（tag 前缀 `buildcache-<机型>-<分支>`，不是固件），下次开编前先展开、再 `make`
+增量编译，只重编有改动的部分。
+
+- **首次**：用 `restore+save` 跑一遍。`restore` 找不到快照会打一条 warning 然后按全量编，
+  编完自动存下第一份快照。
+- **之后**：继续用 `restore+save`（或只想用缓存就 `restore`），单次可望压到 15–25 分钟。
+- 快照按「机型 + 分支」各存一份，换机型/换分支各建各的；同一 tag 只保留最新一份
+  （保存时先删同名 tag 再建）。
+- 快照是打包压缩后的分卷（每卷 1.9 GB，Release 单文件上限 2 GB），下载解压本身就是
+  几分钟；如果磁盘吃紧（展开后根分区不足 15 GB 会打 warning），改用 `off` 全量编译。
+- 快照里**不含** `.config`：每次仍按 `device` / `packages` / `extra_config` 重新生成，
+  所以换参数不会带上旧配置，只是复用已编好的对象。
+- 它和下面的 ccache 是两套东西：ccache 命中只省「编译单个文件」，整树快照还省掉
+  configure、工具链构建和源码解压。
 
 ## 三个提前拦截
 

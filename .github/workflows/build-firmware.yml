@@ -56,6 +56,16 @@ on:
         required: false
         type: boolean
         default: true
+      build_cache:
+        description: '整树编译缓存（存在本仓库 Release，按机型+分支各一份）：off=不用；restore=先展开上次快照再增量编；save=编完存一份；restore+save=两者都做'
+        required: false
+        type: choice
+        default: 'off'
+        options:
+          - 'off'
+          - restore
+          - save
+          - restore+save
 
 # 同一仓库同一分支同一机型不并发编译，避免抢占 runner 与缓存
 concurrency:
@@ -206,8 +216,47 @@ jobs:
             build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
             gettext git libncurses-dev libssl-dev libelf-dev python3-dev \
             python3-setuptools rsync swig unzip zlib1g-dev file wget bc cpio \
-            bzip2 xz-utils patch time autoconf automake libtool-bin pkg-config ccache
+            bzip2 xz-utils patch time autoconf automake libtool-bin pkg-config ccache zstd
           ccache --version | head -1
+
+      # 整树编译缓存（方案 B）：把上次编完的 build_dir/staging_dir/dl 展开回源码树，
+      # 后面的 make 只重编有改动的部分。快照按「机型 + 分支」各存一份，放在本仓库
+      # Release（tag 前缀 buildcache-），不占 Actions cache 的 10 GB 配额。
+      - name: 展开编译缓存
+        if: contains(inputs.build_cache, 'restore')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DEVICE: ${{ inputs.device }}
+          SLUG: ${{ steps.ref.outputs.slug }}
+        run: |
+          set -uo pipefail
+          tag="buildcache-${DEVICE}-${SLUG}"
+          echo "缓存 tag: ${tag}"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            echo "::warning::没有 ${tag} 的快照（首次请先用 save 跑一遍），本次按全量编译"
+            exit 0
+          fi
+          tmp=$(mktemp -d)
+          if ! gh release download "$tag" --pattern 'part-*' --dir "$tmp"; then
+            echo "::warning::快照下载失败，本次按全量编译"
+            rm -rf "$tmp"; exit 0
+          fi
+          ls -l "$tmp"
+          if ! cat "$tmp"/part-* | zstd -d -T0 -c | tar -xf -; then
+            echo "::warning::快照解压失败（上次打包可能不完整），弃用并重新全量编译"
+            rm -rf build_dir staging_dir dl
+            rm -rf "$tmp"; exit 0
+          fi
+          rm -rf "$tmp"
+          echo "已展开: build_dir=$(du -sh build_dir 2>/dev/null | cut -f1)" \
+               "staging_dir=$(du -sh staging_dir 2>/dev/null | cut -f1)" \
+               "dl=$(du -sh dl 2>/dev/null | cut -f1)"
+          df -h /
+          avail=$(df -Pm / | awk 'NR==2 {print $4}')
+          if [ "${avail:-0}" -lt 15360 ]; then
+            echo "::warning::展开后根分区只剩 ${avail} MiB，可能不够编完；若遇写入失败请改用 build_cache=off"
+          fi
 
       - name: 更新并安装 feeds
         env:
@@ -393,6 +442,42 @@ jobs:
             cat SHA256SUMS.ci
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # 编完把整棵树打成快照存回 Release，供下次 build_cache=restore 展开。
+      # Release 单文件上限 2 GB，所以用 split 切成 1.9 GB 分卷；解压时按文件名顺序
+      # cat 回一条流即可（split -d 的 part-00/01/... 字典序就是原始顺序）。
+      # 只保留最新一份：先删同名 tag 再建，避免快照越堆越多。
+      - name: 保存编译缓存
+        if: contains(inputs.build_cache, 'save')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DEVICE: ${{ inputs.device }}
+          SLUG: ${{ steps.ref.outputs.slug }}
+          REF_SHA: ${{ steps.ref.outputs.sha }}
+        run: |
+          set -uo pipefail
+          tag="buildcache-${DEVICE}-${SLUG}"
+          tmp=$(mktemp -d)
+          echo "打包 build_dir / staging_dir / dl ..."
+          du -sh build_dir staging_dir dl 2>/dev/null || true
+          if ! tar -cf - build_dir staging_dir dl | zstd -T0 -3 -q -o "$tmp/snapshot.zst"; then
+            echo "::warning::打包失败，跳过缓存保存（不影响固件）"
+            rm -rf "$tmp"; exit 0
+          fi
+          ls -lh "$tmp/snapshot.zst"
+          split -b 1900M -d -a 2 "$tmp/snapshot.zst" "$tmp/part-"
+          ls -lh "$tmp"/part-*
+          gh release delete "$tag" --yes --cleanup-tag >/dev/null 2>&1 || true
+          if ! gh release create "$tag" "$tmp"/part-* \
+                 --title "build cache ${DEVICE} ${SLUG}" \
+                 --notes "自动生成的编译缓存快照（不是固件）。commit \`${REF_SHA}\`，$(date -u +%FT%TZ)。下次用 build_cache=restore 展开后增量编译。" \
+                 --latest=false; then
+            echo "::warning::缓存快照上传失败（不影响固件产物）"
+          else
+            echo "::notice::缓存快照已保存: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${tag}"
+          fi
+          rm -rf "$tmp"
 
       # 默认把镜像作为「原始文件」逐個发布到 Release。Release 的 assets 不做任何
       # 打包/压缩，下载下来就是 .bin 本身，可以直接刷机。
