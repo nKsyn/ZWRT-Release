@@ -1,0 +1,562 @@
+name: Build Incremental
+
+# 增量编译入口：只重编「相对上次快照真正改动过的包」，然后把 rootfs 重新组装成镜像。
+# 和 build-firmware.yml 的区别：
+#   * build-firmware.yml 是不带状态的干净全量编译（适合出正式版、验证 PR）
+#   * 这个工作流依赖一份「上次编完的整树快照」，改一个包只需要几分钟
+#
+# 快照自己管自己：每次跑完都会把新的整树快照存回本仓库 Release（tag 前缀 incbuild-），
+# 和 build-firmware.yml 的 buildcache- 快照互不干扰。
+#
+# 首次运行（该机型 + 分支还没有 incbuild- 快照）会自动退化成全量编译，属于正常现象，
+# 跑完这一遍之后才开始有增量效果。
+run-name: IncBuild ${{ inputs.repo }}@${{ inputs.branch }} / ${{ inputs.device }} by @${{ github.actor }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: '源码仓库（owner/name 或 GitHub 链接，如 nKsyn/ZWRT）'
+        required: false
+        type: string
+        default: nKsyn/ZWRT
+      branch:
+        description: '要编译的分支/标签/commit（增量基线从这个分支上一次的快照来）'
+        required: true
+        type: string
+        default: master
+      device:
+        description: '目标机型（Target Profile，快照按机型+分支各一份）'
+        required: true
+        type: choice
+        default: cmdc_hx5-9salite
+        options:
+          - cmdc_hx5-9salite
+          - zte_zxslc-sr1010
+          - zte_zxslc-sr1010-max
+          - star_sg350h
+          - zte_f7005mv3
+          - zte_g7615
+      packages:
+        description: '附加软件包（空格或逗号分隔；与上次不同会触发相应包重编）'
+        required: false
+        type: string
+        default: ''
+      extra_config:
+        description: '追加的 .config 行（每行一条，留空即可）'
+        required: false
+        type: string
+        default: ''
+      publish_release:
+        description: '把产物作为原始文件发布到 Release（勾掉则只上传 Artifact）'
+        required: false
+        type: boolean
+        default: true
+      save_snapshot:
+        description: '编完把整树快照存回 Release（增量全靠它，除非在排查问题否则别关）'
+        required: false
+        type: boolean
+        default: true
+
+# 快照是「读-改-写」的，同一机型同一分支必须串行，否则两个任务会互相覆盖
+concurrency:
+  group: incbuild-${{ inputs.repo }}-${{ inputs.branch }}-${{ inputs.device }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  TZ: Asia/Shanghai
+  GIT_TERMINAL_PROMPT: '0'
+  DEFAULT_REPO: nKsyn/ZWRT
+  # 归一化用的固定时间（2000-01-01Z）：只要早于快照里的 stamp 就行
+  NORM_EPOCH: '946684800'
+
+jobs:
+  build:
+    name: ${{ inputs.branch }} / ${{ inputs.device }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+
+    steps:
+      - name: 解析仓库与分支
+        id: ref
+        env:
+          RAW_REPO: ${{ inputs.repo }}
+          BRANCH: ${{ inputs.branch }}
+          DEVICE: ${{ inputs.device }}
+          GH_TOKEN: ${{ secrets.SRC_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+
+          repo=$(printf '%s' "${RAW_REPO:-$DEFAULT_REPO}" \
+                 | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+                       -e 's#^[A-Za-z][A-Za-z0-9+.-]*://[^/]*/##' \
+                       -e 's#^git@[^:]*:##' \
+                       -e 's#\.git$##' -e 's#/*$##')
+          if ! printf '%s' "$repo" | grep -qE '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'; then
+            echo "::error::仓库地址 \"${RAW_REPO}\" 无法识别，请填 owner/name 或 GitHub 链接"
+            exit 1
+          fi
+
+          repo_slug=$(printf '%s' "$repo" | tr '/' '-')
+          slug=$(printf '%s' "$BRANCH" | sed 's#[^A-Za-z0-9._-]#-#g')
+
+          if printf '%s' "$BRANCH" | grep -qE '^[0-9a-f]{7,40}$'; then
+            sha=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
+                    -H "Accept: application/vnd.github+json" \
+                    "https://api.github.com/repos/${repo}/commits/${BRANCH}" 2>/dev/null \
+                  | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha"])' 2>/dev/null || true)
+            if [ -z "${sha:-}" ]; then
+              echo "::error::${repo} 中找不到 commit ${BRANCH}（换成分支名，或填完整 40 位 SHA）"
+              exit 1
+            fi
+          else
+            lines=$(git ls-remote "https://github.com/${repo}.git" \
+                      "refs/heads/${BRANCH}" "refs/tags/${BRANCH}" 2>/dev/null || true)
+            if [ -z "$lines" ]; then
+              echo "::error::${repo} 中找不到分支或标签 ${BRANCH}"
+              echo "当前可用分支："
+              git ls-remote --heads "https://github.com/${repo}.git" | sed 's#.*refs/heads/#  - #'
+              exit 1
+            fi
+            sha=$(printf '%s\n' "$lines" | head -1 | cut -f1)
+          fi
+
+          {
+            echo "repo=${repo}"
+            echo "repo_slug=${repo_slug}"
+            echo "sha=${sha}"
+            echo "slug=${slug}"
+            echo "tag=incbuild-${DEVICE}-${slug}"
+          } >> "$GITHUB_OUTPUT"
+          echo "将编译 ${repo}@${BRANCH} -> ${sha}（快照 tag: incbuild-${DEVICE}-${slug}）"
+
+      - name: 检查增量快照
+        id: snap
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.ref.outputs.tag }}
+        run: |
+          set -uo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            echo "找到快照 ${TAG}"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::没有 ${TAG} 的快照，本次是全量编译（跑完会存一份，下次开始才有增量）"
+          fi
+
+      - name: 检出源码
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.ref.outputs.repo }}
+          ref: ${{ steps.ref.outputs.sha }}
+          token: ${{ secrets.SRC_TOKEN || github.token }}
+          # 必须完整历史：要用「快照那个 commit」和 HEAD 做 diff 才能算出改动了什么
+          fetch-depth: 0
+
+      - name: 清理磁盘并挂载 swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          sudo docker image prune -af >/dev/null 2>&1 || true
+
+          swap_mb=$(free -m | awk '/^Swap:/ {print $2}')
+          if [ "${swap_mb:-0}" -ge 3072 ]; then
+            echo "runner 已有 ${swap_mb} MiB swap，跳过创建"
+          else
+            set +e
+            sudo swapoff /swapfile 2>/dev/null
+            sudo rm -f /swapfile
+            sudo fallocate -l 4G /swapfile 2>/dev/null
+            if [ ! -s /swapfile ]; then
+              sudo rm -f /swapfile
+              sudo dd if=/dev/zero of=/swapfile bs=1M count=4096 status=none
+            fi
+            sudo chmod 600 /swapfile && sudo mkswap /swapfile >/dev/null && sudo swapon /swapfile
+            [ $? -ne 0 ] && echo "::warning::swap 创建失败，将只用物理内存编译（OOM 风险上升）"
+            set -e
+          fi
+          df -h / && free -h
+
+      - name: 安装编译依赖
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
+            gettext git libncurses-dev libssl-dev libelf-dev python3-dev \
+            python3-setuptools rsync swig unzip zlib1g-dev file wget bc cpio \
+            bzip2 xz-utils patch time autoconf automake libtool-bin pkg-config ccache zstd
+
+      # 快照内容：build_dir / staging_dir / dl / bin + 一份 .buildcache-meta。
+      # bin 必须一起存：每个包的 .ipk/.apk 是在 bin/targets/<board>/<sub>/packages 里
+      # 生成的，只恢复 build_dir 的话所有包的打包步骤（ipkg-build + readelf 依赖检查
+      # + strip）都会重跑一遍——那才是增量里最大的浪费。
+      - name: 展开增量快照
+        id: restore
+        if: steps.snap.outputs.found == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.ref.outputs.tag }}
+        run: |
+          set -uo pipefail
+          tmp=$(mktemp -d)
+          if ! gh release download "$TAG" --pattern 'part-*' --dir "$tmp"; then
+            echo "::warning::快照下载失败，本次按全量编译"
+            rm -rf "$tmp"; exit 0
+          fi
+          ls -l "$tmp"
+          if ! cat "$tmp"/part-* | zstd -d -T0 -c | tar -xf -; then
+            echo "::warning::快照解压失败（上次打包可能不完整），弃用并重新全量编译"
+            rm -rf build_dir staging_dir dl bin .buildcache-meta
+            rm -rf "$tmp"; exit 0
+          fi
+          rm -rf "$tmp"
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+
+          # 快照里带着上次的镜像，删掉，免得这次编译失败时旧镜像被当成新产物发布；
+          # packages/ 里的 .ipk 要留着，那是增量的本钱
+          find bin/targets -type f \
+            \( -name '*sysupgrade.bin' -o -name '*factory.bin' -o -name '*.itb' \
+               -o -name 'sha256sums' -o -name 'SHA256SUMS.ci' \) -delete 2>/dev/null || true
+
+          echo "已展开: build_dir=$(du -sh build_dir 2>/dev/null | cut -f1)" \
+               "staging_dir=$(du -sh staging_dir 2>/dev/null | cut -f1)" \
+               "dl=$(du -sh dl 2>/dev/null | cut -f1)" \
+               "bin=$(du -sh bin 2>/dev/null | cut -f1)"
+          if [ -f .buildcache-meta ]; then
+            echo "快照基线: $(sed -n 's/^commit=//p' .buildcache-meta) 于 $(sed -n 's/^created=//p' .buildcache-meta)"
+          else
+            echo "::warning::快照里没有 .buildcache-meta，判断不了改动范围（会全量编译）"
+          fi
+          df -h /
+
+      # feeds 每次照常更新：快照里没有 feeds 目录（几百 MB 的 git 数据不值得存），
+      # clone 下来之后靠下一步按 SHA 归一化 mtime 来避免「全部变脏」。
+      - name: 更新并安装 feeds
+        run: |
+          set -euo pipefail
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: 生成 .config
+        env:
+          DEVICE: ${{ inputs.device }}
+          PACKAGES: ${{ inputs.packages }}
+          EXTRA_CONFIG: ${{ inputs.extra_config }}
+        run: |
+          set -euo pipefail
+
+          ALLOWED="cmdc_hx5-9salite zte_zxslc-sr1010 zte_zxslc-sr1010-max star_sg350h zte_f7005mv3 zte_g7615"
+          case " $ALLOWED " in
+            *" $DEVICE "*) ;;
+            *) echo "::error::未知机型 ${DEVICE}"; exit 1 ;;
+          esac
+
+          {
+            echo "CONFIG_TARGET_zte=y"
+            echo "CONFIG_TARGET_zte_zx279133=y"
+            echo "CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y"
+            echo "CONFIG_DEVEL=y"
+            echo "CONFIG_CCACHE=y"
+            echo 'CONFIG_CCACHE_DIR="/home/runner/.ccache"'
+          } > .config
+
+          : > .build-packages
+          for p in $(printf '%s' "$PACKAGES" | tr ',;' '  '); do
+            case "$p" in
+              -*) echo "# CONFIG_PACKAGE_${p#-} is not set" >> .config ;;
+              *)  echo "CONFIG_PACKAGE_${p}=y" >> .config
+                  echo "$p" >> .build-packages ;;
+            esac
+          done
+          if [ -n "$(printf '%s' "$EXTRA_CONFIG" | tr -d '[:space:]')" ]; then
+            printf '%s\n' "$EXTRA_CONFIG" | sed '/^[[:space:]]*$/d' >> .config
+          fi
+
+          if ! make defconfig; then
+            echo "::error::make defconfig 失败（多为 feeds 元数据或 package Makefile 报错）"
+            exit 1
+          fi
+          if ! grep -qx "CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y" .config; then
+            echo "::error::defconfig 丢弃了机型 ${DEVICE}，检查 target/linux/zte/image/*.mk"
+            exit 1
+          fi
+
+          # 包名写错时 defconfig 不会报错，只会静默丢掉，这里显式拦一笔
+          missing=()
+          while IFS= read -r p; do
+            [ -n "$p" ] || continue
+            grep -qxF "Package: ${p}" tmp/.packageinfo || missing+=("$p")
+          done < .build-packages
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::这些软件包不在源码树/feed 中: ${missing[*]}"
+            exit 1
+          fi
+          echo "启用软件包总数: $(grep -c '^CONFIG_PACKAGE_.*=y$' .config)"
+
+      # 增量编译的真正开关。恢复快照只搬回了编好的目录，源码是刚 checkout 的，每个
+      # 文件的 mtime 都是「现在」；而 OpenWrt 的增量判断（scripts/timestamp.pl + rdep）
+      # 只看 mtime，于是整棵树都被当成改过 —— 快照等于白展开（实测一次 20 万次 ccache
+      # miss，和全量没区别）。
+      # 这里把「快照那个 commit 之后没动过」的文件统一拨回一个固定时间，只把真正改过
+      # 的文件留在当前时间，make 才会只重编这些包。
+      - name: 归一化源码时间戳（决定这次只编哪些包）
+        if: steps.restore.outputs.ok == 'true'
+        run: |
+          set -uo pipefail
+          meta=.buildcache-meta
+          if [ ! -f "$meta" ]; then
+            echo "::warning::快照没有 ${meta}，按全量编译"
+            exit 0
+          fi
+          base=$(sed -n 's/^commit=//p' "$meta" | head -1)
+          echo "快照基线 commit: ${base:-未知} / 本次 commit: $(git rev-parse HEAD)"
+          if [ -z "${base:-}" ] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            echo "::warning::快照的 commit 不在本地历史里（分支被重写或快照过旧），按全量编译"
+            exit 0
+          fi
+          if ! git merge-base --is-ancestor "$base" HEAD; then
+            echo "::warning::快照 commit 不是 HEAD 的祖先，按全量编译"
+            exit 0
+          fi
+
+          # 1) 主源码树：所有已跟踪文件拨回固定时间（.config / tmp / bin 这些未跟踪的不动）
+          git ls-files -z | xargs -0 -r touch -h -d "@${NORM_EPOCH}"
+
+          # 2) 相对快照改过的文件（新增/修改）留在「现在」；删除的文件不在这里，它由
+          #    .dep_files 清单比对发现，同样会触发重编
+          changed=$(mktemp)
+          git diff -z --name-only --no-renames --diff-filter=d "$base" HEAD > "$changed"
+          if [ -s "$changed" ]; then
+            xargs -0 -r touch -h < "$changed"
+          fi
+          n=$(tr -cd '\0' < "$changed" | wc -c)
+          echo "主源码树改动 ${n} 个文件"
+
+          # 3) feeds 是独立 git 仓库，按快照里记的 SHA 同样处理：没更新的拨回固定时间
+          #    （否则每次重新 clone 下来的 feeds 会让上千个包都「变脏」）
+          for d in feeds/*/; do
+            name=${d#feeds/}; name=${name%/}
+            [ -d "${d}.git" ] || continue
+            old=$(sed -n "s/^feed:${name}=//p" "$meta" | head -1)
+            if [ -z "${old:-}" ] || ! git -C "$d" cat-file -e "${old}^{commit}" 2>/dev/null; then
+              echo "  feeds/${name}: 快照里没有基线，保持原样（其下的包会重编）"
+              continue
+            fi
+            (
+              cd "$d" || exit 1
+              git ls-files -z | xargs -0 -r touch -h -d "@${NORM_EPOCH}"
+              git diff -z --name-only --no-renames --diff-filter=d "$old" HEAD > /tmp/feed-changed
+              [ -s /tmp/feed-changed ] && xargs -0 -r touch -h < /tmp/feed-changed
+              echo "  feeds/${name}: $(tr -cd '\0' < /tmp/feed-changed | wc -c) 个文件有更新"
+            )
+          done
+
+          # 4) 把改动落到「哪些包」上打出来，日志里一眼能看到这次编了什么
+          if [ "$n" -gt 0 ] && [ "$n" -le 200 ]; then
+            tr '\0' '\n' < "$changed" | while IFS= read -r f; do
+              d=$(dirname "$f")
+              while [ "$d" != "." ] && [ ! -f "$d/Makefile" ]; do d=$(dirname "$d"); done
+              [ -f "$d/Makefile" ] && echo "$d"
+            done | sort | uniq -c | sort -rn | sed 's/^/  改动包: /'
+          elif [ "$n" -gt 200 ]; then
+            echo "改动文件较多（${n} 个），不逐个列包名"
+          fi
+          rm -f "$changed"
+
+      - name: 恢复 ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: inc-ccache-${{ inputs.device }}-${{ steps.ref.outputs.slug }}-${{ github.run_id }}
+          restore-keys: |
+            inc-ccache-${{ inputs.device }}-${{ steps.ref.outputs.slug }}-
+            inc-ccache-${{ inputs.device }}-
+
+      - name: 预下载源码包
+        run: |
+          set -o pipefail
+          ccache -M 1G || true
+          make download -j8 || make download -j1 V=s || true
+          broken=$(find dl -type f -size -1024c 2>/dev/null | head -20 || true)
+          if [ -n "$broken" ]; then
+            echo "::warning::以下源码包下载不完整，相关软件包编译时会失败:"
+            echo "$broken"
+          fi
+
+      # make 本身不需要指定"只编某几个包"：stamp 都在、时间戳归一化之后，make 自己
+      # 只会重编改动过的包和依赖它的包，最后必然走到 package/install + target/install
+      # 重新组装 rootfs 并生成镜像。
+      - name: 编译（只重编改动过的包）
+        run: |
+          if ! make -j"$(nproc)"; then
+            echo "::warning::并行编译失败，改用单线程重跑以拿到完整报错"
+            make -j1 V=s
+          fi
+          ccache -s || true
+
+      - name: 汇总产物
+        env:
+          REF_SHA: ${{ steps.ref.outputs.sha }}
+          SRC: ${{ steps.ref.outputs.repo }}
+          SRC_BRANCH: ${{ inputs.branch }}
+          RESTORED: ${{ steps.restore.outputs.ok }}
+        run: |
+          set -euo pipefail
+          OUT=bin/targets/zte/zx279133
+          if [ ! -d "$OUT" ]; then
+            echo "::error::没有生成 $OUT，编译可能未产出镜像"
+            exit 1
+          fi
+
+          cd "$OUT"
+          ls -lh
+          : > SHA256SUMS.ci
+          while IFS= read -r f; do
+            sha256sum "$f" >> SHA256SUMS.ci
+          done < <(find . -type f \( -name '*sysupgrade.bin' -o -name '*factory.bin' -o -name '*.itb' \) | sort)
+          cat SHA256SUMS.ci
+
+          {
+            echo "## 增量构建完成"
+            echo
+            echo "| 项目 | 值 |"
+            echo "| :--- | :--- |"
+            echo "| 源码 | \`${SRC}\` @ \`${SRC_BRANCH}\` |"
+            echo "| commit | \`${REF_SHA:0:10}\` |"
+            echo "| 机型 | \`${{ inputs.device }}\` |"
+            echo "| 附加软件包 | \`${{ inputs.packages }}\` |"
+            echo "| 增量 | ${RESTORED:+是}${RESTORED:-否（本次为全量编译）} |"
+            echo
+            echo '```'
+            cat SHA256SUMS.ci
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # 快照要在这个时间点存：镜像已经生成、下一步发布失败也不影响缓存。
+      # 失败时不存（if: success()），免得把半截的编译树写进快照，下次更难查。
+      - name: 保存增量快照
+        # 布尔输入在 UI 里是字符串，API 派发时可能是真布尔，所以判「不是 false」
+        if: success() && github.event.inputs.save_snapshot != 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.ref.outputs.tag }}
+          SLUG: ${{ steps.ref.outputs.slug }}
+          DEVICE: ${{ inputs.device }}
+          REF_SHA: ${{ steps.ref.outputs.sha }}
+        run: |
+          set -uo pipefail
+          # 记录基线：下次靠 commit + 各 feed 的 SHA 判断哪些文件动过
+          {
+            echo "commit=${REF_SHA}"
+            echo "device=${DEVICE}"
+            echo "created=$(date -u +%FT%TZ)"
+            for d in feeds/*/; do
+              n=${d#feeds/}; n=${n%/}
+              [ -d "${d}.git" ] || continue
+              s=$(git -C "$d" rev-parse HEAD 2>/dev/null || true)
+              [ -n "$s" ] && echo "feed:${n}=${s}"
+            done
+          } > .buildcache-meta
+          cat .buildcache-meta
+
+          tmp=$(mktemp -d)
+          echo "打包 build_dir / staging_dir / dl / bin ..."
+          du -sh build_dir staging_dir dl bin 2>/dev/null || true
+          if ! tar -cf - build_dir staging_dir dl bin .buildcache-meta \
+                 | zstd -T0 -3 -q -o "$tmp/snapshot.zst"; then
+            echo "::warning::打包失败，跳过快照保存（不影响固件）"
+            rm -rf "$tmp"; exit 0
+          fi
+          ls -lh "$tmp/snapshot.zst"
+          # Release 单文件上限 2 GB，切成 1.9 GB 分卷；part-00/01/... 字典序即原序
+          split -b 1900M -d -a 2 "$tmp/snapshot.zst" "$tmp/part-"
+          ls -lh "$tmp"/part-*
+          gh release delete "$TAG" --yes --cleanup-tag >/dev/null 2>&1 || true
+          if ! gh release create "$TAG" "$tmp"/part-* \
+                 --title "incremental build cache ${DEVICE} ${SLUG}" \
+                 --notes "增量编译快照（不是固件）。基线 commit \`${REF_SHA}\`，$(date -u +%FT%TZ)。下次 Build Incremental 展开后只重编改动过的包。" \
+                 --latest=false; then
+            echo "::warning::快照上传失败（不影响固件产物）"
+          else
+            echo "::notice::快照已保存: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${TAG}"
+          fi
+          rm -rf "$tmp"
+
+      - name: 发布到 Release（原始文件，不打包）
+        if: github.event.inputs.publish_release != 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SRC: ${{ steps.ref.outputs.repo }}
+          SRC_BRANCH: ${{ inputs.branch }}
+          REPO_SLUG: ${{ steps.ref.outputs.repo_slug }}
+          SLUG: ${{ steps.ref.outputs.slug }}
+          REF_SHA: ${{ steps.ref.outputs.sha }}
+          DEVICE: ${{ inputs.device }}
+        run: |
+          set -euo pipefail
+          OUT=bin/targets/zte/zx279133
+
+          # 前缀 inc- 与 build-firmware.yml 的 build- 区分开：同一个 commit 的全量
+          # 产物和增量产物各有各的 tag，不会互相覆盖
+          tag="inc-${REPO_SLUG}-${DEVICE}-${SLUG}-${REF_SHA:0:8}"
+          tag=$(printf '%s' "$tag" | sed 's#[^A-Za-z0-9._-]#-#g' | cut -c1-120)
+
+          mapfile -t files < <(find "$OUT" -type f \
+            \( -name '*sysupgrade.bin' -o -name '*factory.bin' -o -name '*.itb' \
+               -o -name 'sha256sums' -o -name 'SHA256SUMS.ci' \) | sort)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::没有可发布的镜像文件"
+            exit 1
+          fi
+          echo "发布 ${#files[@]} 个原始文件到 tag ${tag}："
+          printf '  %s\n' "${files[@]}"
+
+          notes=$(mktemp)
+          {
+            echo "| 项目 | 值 |"
+            echo "| :--- | :--- |"
+            echo "| 源码 | \`${SRC}\` @ \`${SRC_BRANCH}\` |"
+            echo "| commit | \`${REF_SHA}\` |"
+            echo "| 机型 | \`${DEVICE}\` |"
+            echo "| 构建方式 | 增量（只重编改动过的包） |"
+            echo
+            echo "产物为原始文件（非压缩包），下载后可直接 sysupgrade。"
+            echo
+            echo '```'
+            cat "$OUT/SHA256SUMS.ci" 2>/dev/null || true
+            echo '```'
+          } > "$notes"
+
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release ${tag} 已存在，覆盖同名资产"
+            gh release upload "$tag" "${files[@]}" --clobber
+          else
+            gh release create "$tag" "${files[@]}" \
+              --title "${DEVICE} ${SLUG} ${REF_SHA:0:8} (inc)" \
+              --notes-file "$notes"
+          fi
+          echo "::notice::产物已发布: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${tag}"
+
+      - name: 上传固件（Artifact，压缩级别 0）
+        if: github.event.inputs.publish_release == 'false' || failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: inc-firmware-${{ steps.ref.outputs.repo_slug }}-${{ inputs.device }}-${{ steps.ref.outputs.slug }}-${{ steps.ref.outputs.sha }}
+          path: |
+            bin/targets/zte/zx279133/**/*sysupgrade.bin
+            bin/targets/zte/zx279133/**/*factory.bin
+            bin/targets/zte/zx279133/**/*.itb
+            bin/targets/zte/zx279133/**/sha256sums
+            bin/targets/zte/zx279133/**/profiles.json
+            bin/targets/zte/zx279133/**/SHA256SUMS.ci
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
